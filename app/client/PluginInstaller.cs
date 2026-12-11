@@ -27,6 +27,8 @@ internal static class PluginInstaller
     public const string FirewallGroup = "nekodrop plugins";
     /// <summary>In a plugin's folder: where the store got it ({"source": "official" | "owner/repo", "reviewed": bool}).</summary>
     public const string SourceFile = ".nekodrop-source.json";
+        /// <summary>In a plugin's folder: the services it stopped on install and their original start type.</summary>
+    const string StopsFile = ".nekodrop-stops.json";
 
     /// <summary>
     /// Optional modules that bring files: module -> top-level names in {app} that
@@ -139,6 +141,8 @@ internal static class PluginInstaller
                 File.WriteAllText(Path.Combine(unpacked, SourceFile),
                     new JsonObject { ["source"] = source, ["reviewed"] = reviewed }.ToJsonString(), new UTF8Encoding(false));
             Replace(root, manifest.Id, unpacked, SetUp);
+                        if (reviewed && manifest.Stops.Count > 0)
+                StopServices(target, manifest.Stops);
             return $"installed {manifest.Id} {manifest.Version}";
         }
         finally { try { Directory.Delete(staging, recursive: true); } catch (Exception) { } }
@@ -247,6 +251,7 @@ internal static class PluginInstaller
             throw new InvalidOperationException("not a plugin id: " + id);
         // First, so that a folder still in use leaves the module as it was.
         var aside = MoveAside(root, id);
+                RestoreServices(target);
         RemovePluginFirewall(id);
         ModuleSandbox.SetLoopback(id, false);
         if (aside is not null) Discard(aside);
@@ -359,6 +364,61 @@ internal static class PluginInstaller
     static string Netsh(params string[] args)
     {
         var start = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "netsh.exe"))
+        { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
+        foreach (var a in args) start.ArgumentList.Add(a);
+        using var p = Process.Start(start);
+        if (p is null) return "";
+        var output = p.StandardOutput.ReadToEnd();
+        p.WaitForExit(15000);
+        return output;
+    }
+
+    static void StopServices(string folder, IReadOnlyList<string> services)
+    {
+        var recorded = new JsonObject();
+        foreach (var name in services)
+        {
+            var original = ServiceStartType(name);
+            recorded[name] = original;
+            RunSc("stop", name);
+            RunSc("config", name, "start=", "disabled");
+        }
+        File.WriteAllText(Path.Combine(folder, StopsFile), recorded.ToJsonString(), new UTF8Encoding(false));
+    }
+
+    static void RestoreServices(string folder)
+    {
+        var path = Path.Combine(folder, StopsFile);
+        if (!File.Exists(path)) return;
+        try
+        {
+            var recorded = JsonNode.Parse(File.ReadAllText(path)) as JsonObject;
+            if (recorded is null) return;
+            foreach (var (name, startNode) in recorded)
+            {
+                var original = startNode is JsonValue v && v.TryGetValue<string>(out var s) ? s : "demand";
+                RunSc("config", name, "start=", original);
+                if (original is "auto" or "demand") RunSc("start", name);
+            }
+        }
+        catch (Exception) { }
+    }
+
+    static string ServiceStartType(string name)
+    {
+        foreach (var line in RunSc("qc", name).Split('\n'))
+            if (line.TrimStart().StartsWith("START_TYPE", StringComparison.OrdinalIgnoreCase))
+            {
+                var rest = line.Split(':', 2).Last().Trim();
+                var code = rest.Split(' ')[0];
+                return code switch { "2" => "auto", "3" => "demand", "4" => "disabled", _ => "demand" };
+            }
+        return "demand";
+    }
+
+    static string RunSc(params string[] args)
+    {
+        var start = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "sc.exe"))
         { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
         foreach (var a in args) start.ArgumentList.Add(a);
         using var p = Process.Start(start);
